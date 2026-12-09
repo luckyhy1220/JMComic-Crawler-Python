@@ -1,4 +1,8 @@
+import os
+from datetime import datetime
 from html.parser import HTMLParser
+from re import compile
+from typing import Match
 from urllib.parse import unquote, urlparse
 
 from PIL import Image
@@ -7,7 +11,8 @@ from .jm_exception import *
 
 
 class JmcomicText:
-    pattern_jm_domain = compile(r'https://([\w.-]+)')
+    pattern_jm_domain = compile(r'https?://([\w.-]+)')
+    pattern_jm_media_url = compile(r'^https?://([^/]+)(/media/.*)$')
     pattern_jm_pa_id = [
         (compile(r'(photos?|albums?)/(\d+)'), 2),
         (compile(r'id=(\d+)'), 1),
@@ -61,6 +66,13 @@ class JmcomicText:
     pattern_html_album_views = compile(r'<span>(.*?)</span>\n *<span>(次觀看|观看次数|次观看次数)</span>')
     # 評論(div)
     pattern_html_album_comment_count = compile(r'<div class="badge"[^>]*?id="total_video_comments">(\d+)</div>'), 0
+    # 是否已收藏 (HTML端通过主本子收藏按钮带有 btn-primary 判定)
+    pattern_html_album_is_favorite = compile(
+        r'<a\s+[^>]*?(id="album_favorite_\d+"[^>]*?class="[^"]*?'
+        r'\bbtn-primary\b|class="[^"]*?\bbtn-primary\b[^>]*?id="album_favorite_\d+)[^>]*?>'), False
+    # 是否已点赞/喜欢 (HTML端通过顶栏爱心按钮带有 style="color:red" 判定)
+    pattern_html_album_liked = compile(
+        r'id=[\'"]love_likes_\d+[\'"][^>]*>\s*<i[^>]+style=[\'"][^\'"]*color:\s*(red)[^\'"]*[\'"]'), False
 
     # 提取接口返回值信息
     pattern_ajax_favorite_msg = compile(r'</button>(.*?)</div>')
@@ -68,13 +80,16 @@ class JmcomicText:
     pattern_api_response_json_object = compile(r'\{[\s\S]*?}')
 
     pattern_html_comment_next_page = compile(r'id=["\']p_album_comments_\d+_(\d+)["\']')
+    # 网页端签到活动ID (data-dailyid)
+    pattern_html_daily_id = compile(r'data-dailyid="(\d+)"')
 
     @classmethod
     def parse_to_jm_domain(cls, text: str):
-        if text.startswith(JmModuleConfig.PROT):
+        text = text.strip()
+        if text.startswith(('https://', 'http://')):
             return cls.pattern_jm_domain.search(text)[1]
 
-        return text
+        return text.strip('/')
 
     @classmethod
     def parse_to_jm_id(cls, text) -> str:
@@ -141,6 +156,19 @@ class JmcomicText:
         )
 
     @classmethod
+    def parse_daily_id(cls, html: str, default=None) -> Optional[str]:
+        """
+        从网页文本（如禁漫首页）中提取每日签到活动 ID（data-dailyid）
+        """
+        return PatternTool.match_or_default(
+            html,
+            cls.pattern_html_daily_id,
+            default,
+        )
+
+    parse_html_daily_id = parse_daily_id
+
+    @classmethod
     def reflect_new_instance(cls, html: str, cls_field_prefix: str, clazz: type):
 
         def match_field(field_name: str, pattern: Union[Pattern, List[Pattern]], text):
@@ -185,7 +213,10 @@ class JmcomicText:
 
             if field_value is None:
                 if default is None:
-                    msg_tail = '' if JmModuleConfig.FLAG_DUMP_HTML_ON_REGEX_ERROR else '，可通过设置 JmModuleConfig.FLAG_DUMP_HTML_ON_REGEX_ERROR = True 将响应文本保存到文件'
+                    msg_tail = '' if JmModuleConfig.FLAG_DUMP_HTML_ON_REGEX_ERROR else \
+                        ('，可通过设置 JmModuleConfig.FLAG_DUMP_HTML_ON_REGEX_ERROR = True '
+                         '将响应文本保存到文件'
+                         )
                     ExceptionTool.raises_regex(
                         f"文本没有匹配上字段：字段名为'{field_name}'，pattern: [{pattern}]"
                         + (f"\n响应文本=[{html}]" if len(html) < 200 else
@@ -221,23 +252,43 @@ class JmcomicText:
     class DSLReplacer:
 
         def __init__(self):
-            self.dsl_dict: Dict[Pattern, Callable[[Match], str]] = {}
+            self.dsl_dict: Dict[Pattern, Callable[[Match], Optional[str]]] = {}
 
-        def parse_dsl_text(self, text) -> str:
+        def parse_dsl_text(self, text: str) -> str:
             for pattern, replacer in self.dsl_dict.items():
-                text = pattern.sub(replacer, text)
+                def _sub(match: Match, _replacer=replacer) -> str:
+                    res = _replacer(match)
+                    if res is None:
+                        ExceptionTool.raises(f'DSL解析失败，未获取到值: {match[0]}')
+                    return res
+
+                text = pattern.sub(_sub, text)
             return text
 
-        def add_dsl_and_replacer(self, dsl: str, replacer: Callable[[Match], str]):
+        def parse_dsl_text_optional(self, text: str) -> Optional[str]:
+            for pattern, replacer in self.dsl_dict.items():
+                missing = False
+
+                def _sub(match: Match, _replacer=replacer) -> str:
+                    nonlocal missing
+                    res = _replacer(match)
+                    if res is None:
+                        missing = True
+                        return ''
+                    return res
+
+                text = pattern.sub(_sub, text)
+                if missing:
+                    return None
+            return text
+
+        def add_dsl_and_replacer(self, dsl: str, replacer: Callable[[Match], Optional[str]]):
             pattern = compile(dsl)
             self.dsl_dict[pattern] = replacer
 
     @classmethod
-    def match_os_env(cls, match: Match) -> str:
-        name = match[1]
-        value = os.getenv(name, None)
-        ExceptionTool.require_true(value is not None, f'未配置环境变量: {name}')
-        return value
+    def match_os_env(cls, match: Match) -> Optional[str]:
+        return os.getenv(match[1], None)
 
     dsl_replacer = DSLReplacer()
 
@@ -248,6 +299,10 @@ class JmcomicText:
     @classmethod
     def parse_dsl_text(cls, dsl_text: str) -> str:
         return cls.dsl_replacer.parse_dsl_text(dsl_text)
+
+    @classmethod
+    def parse_dsl_text_optional(cls, dsl_text: str) -> Optional[str]:
+        return cls.dsl_replacer.parse_dsl_text_optional(dsl_text)
 
     bracket_map = {'(': ')',
                    '[': ']',
@@ -382,7 +437,7 @@ class JmcomicText:
     @classmethod
     def try_parse_json_object(cls, resp_text: str) -> dict:
         import json
-        text = resp_text.strip()
+        text = resp_text.strip().lstrip('\ufeff')
         if text.startswith('{') and text.endswith('}'):
             # fast case
             return json.loads(text)
@@ -419,6 +474,38 @@ class JmcomicText:
 
         path = f'/media/albums/{cls.parse_to_jm_id(album_id)}{size}.jpg'
         return cls.format_url(path, image_domain)
+
+    @classmethod
+    def parse_jm_media_url(cls, url: str, prefer_original: bool = True) -> Optional[Tuple[str, List[str]]]:
+        """
+        解析禁漫图床链接（https://<domain>/media/...）。
+        仅识别路径以 /media/ 开头的禁漫图片链接，避免误改写第三方外链；
+        匹配时返回 (带查询参数的相对路径, 去重候选图床域名列表)。
+        prefer_original=True 时将原 URL 域名前置，保留 HTML 页面提供的图床优先级；
+        API 传 False，直接使用配置列表，不将随机生成的 URL 域名前置。
+        配置列表为空时兜底使用原域名。请求层仍按历史失败次数选择候选节点。
+        """
+        match = cls.pattern_jm_media_url.match(url)
+        if match is None:
+            return None
+        orig_domain, media_path = match[1], match[2]
+        candidates = []
+        # HTML 保留页面指定的原图床；API 跳过这一步，不给随机域名额外优先级。
+        if prefer_original:
+            candidates.append(orig_domain)
+
+        # 按配置顺序补齐备用图床并去重；失败次数相同时，靠前的节点优先。
+        for domain in JmModuleConfig.DOMAIN_IMAGE_LIST:
+            if not domain:
+                continue
+            domain = cls.parse_to_jm_domain(domain)
+            if domain not in candidates:
+                candidates.append(domain)
+
+        # 没有配置可用候选时，仍允许请求原 URL 的图床。
+        if not candidates:
+            candidates.append(orig_domain)
+        return media_path, candidates
 
     @classmethod
     def compare_versions(cls, v1: str, v2: str) -> int:
@@ -481,7 +568,7 @@ class CommentParser(HTMLParser):
         comment = {
             'CID': (attrs.get('data-cid') or '').strip('{}'),
             'AID': None,
-            'UID': None,
+            'UID': attrs.get('data-userid') or None,
             'parent_CID': parent['CID'] if parent is not None else None,
             'content_parts': [],
             'username': None,
@@ -538,15 +625,22 @@ class CommentParser(HTMLParser):
             if self._inside_class('timeline-left') and '/user/' in path:
                 username = path.split('/user/', 1)[1].split('/', 1)[0]
                 comment['username'] = unquote(username)
-            if self._inside_class('timeline-ft') and '/photo/' in path:
-                comment['AID'] = path.split('/photo/', 1)[1].split('/', 1)[0]
+            if self._inside_class('timeline-ft'):
+                if '/photo/' in path:
+                    comment['AID'] = path.split('/photo/', 1)[1].split('/', 1)[0]
+                elif '/album/' in path:
+                    comment['AID'] = path.split('/album/', 1)[1].split('/', 1)[0]
 
         if tag == 'img':
             path = urlparse(attrs.get('src') or '').path
             if self._inside_class('timeline-left') and '/media/users/' in path:
+                explicit_user_id = attrs.get('data-userid')
+                if explicit_user_id:
+                    comment['UID'] = explicit_user_id
+
                 filename = path.split('/media/users/', 1)[1].split('/', 1)[0]
                 user_id = filename.rsplit('.', 1)[0]
-                if user_id.isdigit():
+                if comment['UID'] is None and user_id.isdigit():
                     comment['UID'] = user_id
 
         if tag in self.void_elements:
@@ -633,9 +727,10 @@ class JmPageTool:
     pattern_html_search_tags = compile(r'<a[^>]*?>(.*?)</a>')
 
     # 查找错误，例如 [错误，關鍵字過短，請至少輸入兩個字以上。]
-    pattern_html_search_error = compile(r'<fieldset>\n<legend>(.*?)</legend>\n<div class=.*?>\n(.*?)\n</div>\n</fieldset>')
+    pattern_html_search_error = compile(
+        r'<fieldset>\n<legend>(.*?)</legend>\n<div class=.*?>\n(.*?)\n</div>\n</fieldset>')
 
-    pattern_html_search_total = compile(r'class="text-white">(\d+)</span> A漫.'), 0
+    pattern_html_search_total = compile(r'class="text-white">(\d+)\+?</span>\s*(?:A漫|搜索結果|搜尋結果)'), 0
 
     # 收藏页面的本子结果
     pattern_html_favorite_content = compile(
@@ -646,7 +741,7 @@ class JmPageTool:
     )
 
     # 收藏夹的收藏总数
-    pattern_html_favorite_total = compile(r' : (\d+)[^/]*/\D*(\d+)')
+    pattern_html_favorite_total = compile(r'(?:總數|总数)\s*:\s*(\d+)\s*/\s*(\d+)')
 
     # 所有的收藏夹
     pattern_html_favorite_folder_list = [
@@ -655,7 +750,7 @@ class JmPageTool:
     ]
 
     @classmethod
-    def parse_html_to_search_page(cls, html: str) -> JmSearchPage:
+    def parse_html_to_search_page(cls, html: str, page_number: Optional[int] = None) -> JmSearchPage:
         # 1. 检查是否失败
         PatternTool.require_not_match(
             html,
@@ -684,10 +779,10 @@ class JmPageTool:
                 album_id, dict(name=title, tags=tags)  # 改成name是为了兼容 parse_api_resp_to_page
             ))
 
-        return JmSearchPage(content, total)
+        return JmSearchPage(content, total, page_number)
 
     @classmethod
-    def parse_html_to_category_page(cls, html: str) -> JmSearchPage:
+    def parse_html_to_category_page(cls, html: str, page_number: Optional[int] = None) -> JmSearchPage:
         content = []
         total = int(PatternTool.match_or_default(html, *cls.pattern_html_search_total))
 
@@ -699,10 +794,10 @@ class JmPageTool:
                 album_id, dict(name=title, tags=tags)  # 改成name是为了兼容 parse_api_resp_to_page
             ))
 
-        return JmSearchPage(content, total)
+        return JmSearchPage(content, total, page_number)
 
     @classmethod
-    def parse_html_to_favorite_page(cls, html: str) -> JmFavoritePage:
+    def parse_html_to_favorite_page(cls, html: str, page_number: Optional[int] = None) -> JmFavoritePage:
         total = int(PatternTool.require_match(
             html,
             cls.pattern_html_favorite_total,
@@ -722,10 +817,10 @@ class JmPageTool:
         folder_list_raw = p2.findall(folder_list_text)
         folder_list = [{'name': fname, 'FID': fid} for fid, fname in folder_list_raw]
 
-        return JmFavoritePage(content, folder_list, total)
+        return JmFavoritePage(content, folder_list, total, page_number)
 
     @classmethod
-    def parse_api_to_search_page(cls, data: AdvancedDict) -> JmSearchPage:
+    def parse_api_to_search_page(cls, data: AdvancedDict, page_number: Optional[int] = None) -> JmSearchPage:
         """
         model_data: {
           "search_query": "MANA",
@@ -751,10 +846,10 @@ class JmPageTool:
         """
         total: int = int(data.total or 0)  # 2024.1.5 data.total可能为None
         content = cls.adapt_content(data.content)
-        return JmSearchPage(content, total)
+        return JmSearchPage(content, total, page_number)
 
     @classmethod
-    def parse_api_to_favorite_page(cls, data: AdvancedDict) -> JmFavoritePage:
+    def parse_api_to_favorite_page(cls, data: AdvancedDict, page_number: Optional[int] = None) -> JmFavoritePage:
         """
         {
           "list": [
@@ -795,10 +890,13 @@ class JmPageTool:
         content = cls.adapt_content(data.list)
         folder_list = data.get('folder_list', [])
 
-        return JmFavoritePage(content, folder_list, total)
+        return JmFavoritePage(content, folder_list, total, page_number)
 
     @classmethod
-    def parse_api_to_album_comment_page(cls, data: AdvancedDict) -> JmAlbumCommentPage:
+    def parse_api_to_album_comment_page(cls,
+                                        data: AdvancedDict,
+                                        page_number=None,
+                                        ) -> JmAlbumCommentPage:
         def parse_comment(item):
             item_data = getattr(item, 'src_dict', item) or {}
             parser = HtmlTextParser()
@@ -827,12 +925,20 @@ class JmPageTool:
         return JmAlbumCommentPage(
             content=content,
             total=total,
+            page_number=page_number,
             raw_data=data,
         )
 
     @classmethod
-    def parse_html_to_album_comment_page(cls, data: AdvancedDict) -> JmAlbumCommentPage:
-        raw_html = data.code or ''
+    def parse_html_to_album_comment_page(cls,
+                                         data: AdvancedDict,
+                                         page_number=None,
+                                         ) -> JmAlbumCommentPage:
+        raw_html = data.get('code')
+        if raw_html is None:
+            message = data.get('message', []) or []
+            raw_html = ''.join(message) if isinstance(message, list) else message
+
         parser = CommentParser()
         parser.feed(raw_html)
         parser.close()
@@ -841,6 +947,7 @@ class JmPageTool:
         return JmAlbumCommentPage(
             content=content,
             total=None,
+            page_number=page_number,
             raw_html=raw_html,
             raw_data=data,
         )
@@ -926,6 +1033,9 @@ class JmApiAdaptTool:
             'related_list',
             'name',
             'description',
+            'is_favorite',
+            'liked',
+            'series_id',
             ('id', 'album_id'),
             ('author', 'authors'),
             ('total_views', 'views'),
@@ -981,7 +1091,10 @@ class JmApiAdaptTool:
                 (chapter.id, chapter.sort, chapter.name)
             )
         fields['episode_list'] = episode_list
-        for it in 'scramble_id', 'page_count', 'pub_date', 'update_date':
+        fields['page_count'] = int(data['total_photos'])
+        fields['pub_date'] = datetime.fromtimestamp(int(data['addtime'])).strftime('%Y-%m-%d')
+
+        for it in 'scramble_id', 'update_date':
             fields[it] = '0'
 
     @classmethod
@@ -1030,8 +1143,9 @@ class JmImageTool:
 
     @classmethod
     def save_directly(cls, resp, filepath):
-        from common import save_resp_content
-        save_resp_content(resp, filepath)
+        mkdir_if_not_exists(os.path.dirname(filepath))
+        with open(filepath, 'wb') as f:
+            f.write(resp.content)
 
     @classmethod
     def decode_and_save(cls,
